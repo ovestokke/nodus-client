@@ -22,3 +22,60 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Keep Cargo.lock: this repository builds an application.
+__pycache__/
+*.py[cod]
+/.cache/
+/.idea/
+/.vscode/
+.DS_Store
+
+# Package builds and downloads (not packaging recipes).
+/dist/
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/nodus-client.tar
+*.pkg.tar.*
+
+# Local configuration, credentials and private test certificates.
+.env
+.env.*
+!.env.example
+!.env.template
+.envrc
+/secrets/
+/.secrets/
+credentials.json
+auth.json
+*.key
+*.pem
+*.p12
+*.pfx
+*.keyring
+pairing-code
+pairing.claimed
+
+# Isolated test runs, local note data and SQLite recovery files.
+/.local-sandbox/
+/.sandbox/
+/nodus-desktop-samples/
+/nodus-desktop-mirror/
+*.sqlite
+*.sqlite3
+*.db
+*-wal
+*-shm
+*.draft
+*.log
+
+# Local coordination and acceptance notebooks, not public documentation.
+/BUILD.md
+/CONFLICTS.md
+/HANDOFF.md
+/JOURNAL.md
+/MIRROR.md
+/OFFLINE-EDITOR.md
+/PLAN.md
+/REX-STATUS.md
+/WORKSPACE.md

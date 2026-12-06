@@ -1,0 +1,33 @@
+name: Arch package
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 60
+    steps:
+      - name: Install build dependencies in the CI container
+        run: pacman -Syu --noconfirm --needed git rustup clang pkgconf libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader fontconfig freetype2
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build and test as an unprivileged user
+        shell: bash
+        run: |
+          useradd --create-home builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env HOME=/home/builder bash packaging/arch/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nodus-desktop-arch-x86_64
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error

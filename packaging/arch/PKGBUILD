@@ -1,0 +1,36 @@
+# The companion build.sh supplies a local git archive and its digest.
+pkgname=nodus-desktop
+pkgver=${NODUS_PACKAGE_VERSION:?Run packaging/arch/build.sh}
+pkgrel=1
+pkgdesc='Native Wayland client and Markdown workspace for Nodus'
+arch=('x86_64')
+url='https://github.com/ovestokke/nodus-client'
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'vulkan-icd-loader' 'fontconfig' 'freetype2')
+makedepends=('rustup' 'clang' 'pkgconf')
+optdepends=('org.freedesktop.secrets: Secret Service keyring for pairing')
+options=('!debug' '!lto')
+source=('nodus-client.tar')
+sha256sums=("${NODUS_SOURCE_SHA256:?Missing git archive digest}")
+
+build() {
+  cd nodus-client
+  # Build a generic x86-64 package even if the host uses a native CPU profile.
+  export RUSTFLAGS='-C target-cpu=x86-64'
+  export CFLAGS='-O2 -pipe -march=x86-64 -mtune=generic' CXXFLAGS='-O2 -pipe -march=x86-64 -mtune=generic'
+  cargo build --release --locked
+}
+
+check() {
+  cd nodus-client
+  export RUSTFLAGS='-C target-cpu=x86-64'
+  export CFLAGS='-O2 -pipe -march=x86-64 -mtune=generic' CXXFLAGS='-O2 -pipe -march=x86-64 -mtune=generic'
+  cargo test --release --locked
+}
+
+package() {
+  cd nodus-client
+  install -Dm755 "${CARGO_TARGET_DIR:-target}/release/nodus-desktop" "$pkgdir/usr/bin/nodus-desktop"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 packaging/arch/nodus-desktop.desktop "$pkgdir/usr/share/applications/nodus-desktop.desktop"
+}

@@ -1,0 +1,22 @@
+[package]
+name = "nodus-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+getrandom = "0.4"
+libc = "=0.2.189"
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+secret-service = { version = "=6.0.0", features = ["crypto-rust"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+url = "2"
+zeroize = "1"
+gpui = { version = "=0.2.2", default-features = false, features = ["wayland"] }
+gpui-component = "=0.5.1"
+pulldown-cmark = { version = "=0.13.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "3"
