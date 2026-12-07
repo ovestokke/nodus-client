@@ -112,3 +112,75 @@ fn interrupted_pages_and_search_reopen_atomically() {
         .unwrap();
     assert_eq!(orgs, 1);
 }
+
+#[test]
+fn cache_scan_covers_live_notes_beyond_the_browse_cap_without_creating_a_profile() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("mirror");
+    scan_cache_at(&root, &mut |_, _, _, _| {
+        panic!("missing cache yielded a note")
+    })
+    .unwrap();
+    assert!(!root.exists());
+    let mirror = Mirror::open(&root, Client::new()).unwrap();
+    scan_cache_at(&root, &mut |_, _, _, _| {
+        panic!("unbound cache yielded a note")
+    })
+    .unwrap();
+    mirror
+        .db()
+        .unwrap()
+        .execute("UPDATE profile SET realm='fixture_realm'", [])
+        .unwrap();
+    let mut events: Vec<_> = (1..=215)
+        .map(|i| note(&i.to_string(), &format!("a{i:03}"), "plain", "live"))
+        .collect();
+    events.push(note("216", "z-note", "Unique final cache body", "live"));
+    events.push(note("217", "a001", "Archived as a tombstone", "trash"));
+    mirror
+        .commit_page(
+            &mirror.status().unwrap(),
+            &page(events, "217", "217", false),
+        )
+        .unwrap();
+    let (display, more) = mirror.browse("").unwrap();
+    assert!(more && !display.iter().any(|entry| entry.id == "z-note"));
+    let mut count = 0;
+    let mut found = None;
+    scan_cache_at(&root, &mut |scope, id, _, body| {
+        assert_eq!(scope.1, "fixture_realm");
+        assert_ne!(id, "a001");
+        if id == "z-note" {
+            assert_eq!(body, "Unique final cache body");
+            found = Some(scope.clone());
+        }
+        count += 1;
+    })
+    .unwrap();
+    let scope = found.expect("215th cached result");
+    assert_eq!(count, 215);
+    assert!(
+        mirror
+            .scoped_note("z-note", Some(&scope))
+            .unwrap()
+            .is_some()
+    );
+    assert!(mirror.scoped_note("a001", Some(&scope)).unwrap().is_none());
+    mirror
+        .db()
+        .unwrap()
+        .execute("UPDATE profile SET realm='other_realm'", [])
+        .unwrap();
+    assert!(mirror.scoped_note("z-note", Some(&scope)).is_err());
+    mirror
+        .db()
+        .unwrap()
+        .execute_batch("PRAGMA user_version=2;")
+        .unwrap();
+    assert!(
+        scan_cache_at(&root, &mut |_, _, _, _| panic!(
+            "unsupported version yielded a result"
+        ))
+        .is_err()
+    );
+}

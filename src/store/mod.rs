@@ -54,6 +54,70 @@ pub struct Entry {
     pub title: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CacheScope(String, String);
+
+pub(crate) fn scan_cached(
+    mut visit: impl FnMut(&CacheScope, String, String, String),
+) -> Result<()> {
+    scan_cache_at(&profile_root()?, &mut visit)
+}
+
+fn scan_cache_at(
+    root: &Path,
+    visit: &mut impl FnMut(&CacheScope, String, String, String),
+) -> Result<()> {
+    fn private(path: &Path, directory: bool) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+            Ok(meta) => {
+                ensure!(
+                    private_file_metadata(&meta)
+                        && if directory {
+                            meta.is_dir()
+                        } else {
+                            meta.is_file() && meta.nlink() == 1
+                        },
+                    "Cache path is not private."
+                );
+                Ok(true)
+            }
+        }
+    }
+    let path = root.join("mirror.sqlite3");
+    if !private(root, true)? || !private(&path, false)? {
+        return Ok(());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(db_error)?;
+    db.busy_timeout(std::time::Duration::from_millis(300))
+        .map_err(db_error)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")
+        .map_err(db_error)?;
+    ensure!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .map_err(db_error)?
+            == 1,
+        "Unsupported paired cache version."
+    );
+    let mut query = db.prepare("SELECT reference, realm, id, title, body FROM profile JOIN note_search WHERE singleton=0 AND realm IS NOT NULL").map_err(db_error)?;
+    let mut rows = query.query([]).map_err(db_error)?;
+    while let Some(r) = rows.next().map_err(db_error)? {
+        let scope = CacheScope(r.get(0).map_err(db_error)?, r.get(1).map_err(db_error)?);
+        visit(
+            &scope,
+            r.get(2).map_err(db_error)?,
+            r.get(3).map_err(db_error)?,
+            r.get(4).map_err(db_error)?,
+        );
+    }
+    Ok(())
+}
+
 pub enum SyncResult {
     Complete,
     Paused,
@@ -109,25 +173,41 @@ fn profile_root() -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
         .ok_or_else(|| anyhow!("No XDG data directory is available."))?;
-    fs::create_dir_all(&data).map_err(|_| anyhow!("Could not create the app data directory."))?;
     Ok(data.join("nodus-desktop-mirror"))
 }
 
 impl Mirror {
     pub fn open_default() -> Result<Self> {
-        Self::open(&profile_root()?, Client::new())
+        let path = profile_root()?;
+        if std::env::var_os("NODUS_MIRROR_DIR").is_none() {
+            fs::create_dir_all(
+                path.parent()
+                    .ok_or_else(|| anyhow!("Invalid mirror path."))?,
+            )?;
+        }
+        Self::open(&path, Client::new())
+    }
+
+    pub fn open_cached() -> Result<Self> {
+        Self::open_profile(&profile_root()?, Client::new(), false)
     }
 
     fn open(root: &Path, client: Client) -> Result<Self> {
+        Self::open_profile(root, client, true)
+    }
+
+    fn open_profile(root: &Path, client: Client, create: bool) -> Result<Self> {
         let unavailable = || {
             anyhow!(
                 "Could not open the private mirror profile. Check its directory and permissions."
             )
         };
-        match DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(_) => return Err(unavailable()),
+        if create {
+            match DirBuilder::new().mode(0o700).create(root) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(_) => return Err(unavailable()),
+            }
         }
         let root_file = OpenOptions::new()
             .read(true)
@@ -147,7 +227,7 @@ impl Mirror {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -158,7 +238,11 @@ impl Mirror {
             meta.is_file() && meta.nlink() == 1 && private_file_metadata(&meta),
             unavailable()
         );
-        let mut db = Connection::open(path).map_err(db_error)?;
+        let mut db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db_error)?;
         db.execute_batch(
             "PRAGMA temp_store=MEMORY; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
         )
@@ -167,7 +251,7 @@ impl Mirror {
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .map_err(db_error)?
         {
-            0 => {
+            0 if create => {
                 let tx = db.transaction().map_err(db_error)?;
                 tx.execute_batch(SCHEMA).map_err(db_error)?;
                 tx.execute(
@@ -240,9 +324,19 @@ impl Mirror {
         Ok((notes, more))
     }
 
+    #[cfg(test)]
     pub fn note(&self, id: &str) -> Result<Option<Note>> {
-        let raw = self
-            .db()?
+        self.scoped_note(id, None)
+    }
+
+    pub(crate) fn scoped_note(&self, id: &str, scope: Option<&CacheScope>) -> Result<Option<Note>> {
+        let db = self.db()?;
+        if let Some(scope) = scope {
+            let matches: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM profile WHERE singleton=0 AND reference=?1 AND realm=?2)",
+                params![scope.0, scope.1], |r| r.get(0)).map_err(db_error)?;
+            ensure!(matches, "The paired cache changed. Search again.");
+        }
+        let raw = db
             .query_row(
                 "SELECT raw FROM snapshots WHERE type='note' AND id=?1",
                 [id],

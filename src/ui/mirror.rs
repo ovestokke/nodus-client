@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use super::{Palette, preview};
 use crate::{
     api::{Kind, Note},
-    store::{Entry, Mirror, Status, SyncResult},
+    store::{CacheScope, Entry, Mirror, Status, SyncResult},
 };
 
 pub struct Library {
@@ -39,13 +39,24 @@ pub struct Library {
     searching: bool,
     search_task: Option<Task<()>>,
     note_task: Option<Task<()>>,
-    selected: Option<String>,
+    note_epoch: u64,
+    loading_note: bool,
+    pending_target: Option<(CacheScope, String)>,
+    selected: Option<(String, Option<CacheScope>)>,
     note: Option<(Note, Option<preview::Preview>)>,
     note_message: &'static str,
 }
 
 impl Library {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_target(None, window, cx)
+    }
+
+    pub fn with_target(
+        target: Option<(CacheScope, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let origin =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://your-nodus.example"));
         let code = Self::code_input(window, cx);
@@ -75,6 +86,9 @@ impl Library {
             searching: false,
             search_task: None,
             note_task: None,
+            note_epoch: 0,
+            loading_note: false,
+            pending_target: target,
             selected: None,
             note: None,
             note_message: "Select a note to read.",
@@ -99,11 +113,19 @@ impl Library {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let cached_only = self.pending_target.is_some();
         self.busy = true;
         self.failed = false;
         self.message = "Opening private mirror…".into();
-        let work = cx.background_executor().spawn(async {
-            let mirror = Arc::new(Mirror::open_default()?);
+        let work = cx.background_executor().spawn(async move {
+            let mirror = Arc::new(if cached_only {
+                Mirror::open_cached()?
+            } else {
+                Mirror::open_default()?
+            });
             let status = mirror.status()?;
             Ok::<_, anyhow::Error>((mirror, status))
         });
@@ -113,6 +135,7 @@ impl Library {
                 this.busy = false;
                 match result {
                     Ok((mirror, status)) => {
+                        let target = this.pending_target.take();
                         this.message = if status.bound {
                             "Opened local mirror. Refresh to check for server changes."
                         } else {
@@ -128,6 +151,9 @@ impl Library {
                         this.mirror = Some(mirror);
                         this.status = Some(status);
                         this.search(cx);
+                        if let Some((scope, id)) = target {
+                            this.open_scoped(id, Some(scope), cx);
+                        }
                     }
                     Err(error) => {
                         this.failed = true;
@@ -139,6 +165,33 @@ impl Library {
         })
         .detach();
         cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &gpui::App) {
+        use gpui::Focusable as _;
+        let field = if self.status.as_ref().is_some_and(|s| s.bound) {
+            &self.query
+        } else {
+            &self.origin
+        };
+        field.focus_handle(cx).focus(window);
+    }
+
+    pub fn open_from_search(
+        &mut self,
+        scope: CacheScope,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mirror.is_some() {
+            self.open_scoped(id, Some(scope), cx);
+        } else {
+            // The in-flight load consumes the latest scoped target. On a failed
+            // load the target stays queued for an explicitly scoped retry.
+            self.pending_target = Some((scope, id));
+            self.load(window, cx);
+        }
     }
 
     pub fn pause(&self) {
@@ -193,8 +246,10 @@ impl Library {
                     }
                 }
                 this.search(cx);
-                if let Some(id) = this.selected.clone() {
-                    this.open(id, cx);
+                if !this.loading_note
+                    && let Some((id, scope)) = this.selected.clone()
+                {
+                    this.open_scoped(id, scope, cx);
                 }
                 cx.notify();
             });
@@ -233,14 +288,20 @@ impl Library {
     }
 
     fn open(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_scoped(id, None, cx);
+    }
+
+    fn open_scoped(&mut self, id: String, scope: Option<CacheScope>, cx: &mut Context<Self>) {
         let Some(mirror) = self.mirror.clone() else {
             return;
         };
-        self.selected = Some(id.clone());
-        self.note = None;
+        self.note_epoch = self.note_epoch.wrapping_add(1);
+        let epoch = self.note_epoch;
+        self.loading_note = true;
+        let selection = (id.clone(), scope.clone());
         self.note_message = "Opening cached note…";
         let work = cx.background_executor().spawn(async move {
-            Ok::<_, anyhow::Error>(mirror.note(&id)?.map(|note| {
+            Ok::<_, anyhow::Error>(mirror.scoped_note(&id, scope.as_ref())?.map(|note| {
                 let parsed = (note.kind == Kind::Text && note.markdown_enabled)
                     .then(|| preview::parse(&note.text));
                 (note, parsed)
@@ -249,10 +310,25 @@ impl Library {
         self.note_task = Some(cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                if this.note_epoch != epoch {
+                    return;
+                }
+                this.loading_note = false;
                 match result {
-                    Ok(Some(note)) => this.note = Some(note),
-                    Ok(None) => this.note_message = "This note is not in the live cached library.",
-                    Err(_) => this.note_message = "Could not read this cached note.",
+                    Ok(Some(note)) => {
+                        this.selected = Some(selection);
+                        this.note = Some(note);
+                    }
+                    Ok(None) => {
+                        this.selected = None;
+                        this.note = None;
+                        this.note_message = "This note is not in the live cached library.";
+                    }
+                    Err(_) => {
+                        this.selected = None;
+                        this.note = None;
+                        this.note_message = "Could not open this cached note. Search again.";
+                    }
                 }
                 cx.notify();
             });
@@ -296,7 +372,7 @@ impl Render for Library {
                 .when(self.busy && self.mirror.is_some(), |el| el.child(Button::new("pause-mirror").label("Pause after current request").small().tab_stop(true)
                     .on_click(cx.listener(|this, _, _, cx| { this.pause(); this.message = "Finishing the current request before pausing…".into(); cx.notify(); })))))
             .child(div().px_4().pb_2().text_size(px(13.)).text_color(rgb(if self.failed { colors.error } else { colors.muted })).child(self.message.clone()))
-            .when(self.mirror.is_none() && !self.busy, |el| el.child(Button::new("retry-mirror").label("Reopen profile").small().tab_stop(true)
+            .when(self.mirror.is_none() && !self.busy, |el| el.child(Button::new("retry-mirror").label(if self.pending_target.is_some() { "Retry opening cached result" } else { "Reopen profile" }).small().tab_stop(true)
                 .on_click(cx.listener(|this, _, window, cx| this.load(window, cx)))))
             .when(!bound && self.mirror.is_some(), |el| el.child(div().flex().flex_1().min_h_0().flex_col().gap_3().max_w(px(620.)).px_4().py_3().id("pair-form").overflow_y_scroll()
                 .child("Enter the HTTPS origin and a code issued in Nodus Web. The keyring must be unlocked. This desktop only reads paired notes.")
@@ -322,19 +398,20 @@ impl Render for Library {
                         .children(self.hits.iter().map(|hit| {
                             let id = hit.id.clone();
                             Button::new(gpui::SharedString::from(id.clone())).small().label(title(&hit.title).to_owned())
-                                .ghost().tab_stop(true).selected(self.selected.as_ref() == Some(&id))
+                                .ghost().tab_stop(true).selected(self.selected.as_ref().is_some_and(|(selected, _)| selected == &id))
                                 .on_click(cx.listener(move |this, _, _, cx| this.open(id.clone(), cx)))
                         }))
                         .when(self.more, |el| el.child("Showing the first 200. Search to narrow results."))))
                 .child(div().id("cached-note").flex_1().min_h_0().min_w_0().overflow_y_scroll().px_5().py_3()
                     .map(|el| match &self.note {
+                        _ if self.loading_note => el.child("Opening cached note…"),
                         None => el.child(self.note_message),
                         Some((note, parsed)) => {
                             let el = el.child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(title(&note.title).to_owned()))
                                 .child(div().pb_3().text_size(px(12.)).text_color(rgb(colors.muted)).child(format!("Read-only · revision {}", note.revision.0)));
                             match note.kind {
                                 Kind::Text => match parsed {
-                                    Some(parsed) => el.child(parsed.render(colors)),
+                                    Some(parsed) => el.child(parsed.render(colors, |_| None)),
                                     None => el.child(div().whitespace_normal().child(note.text.clone())),
                                 },
                                 Kind::Checklist => {

@@ -1,3 +1,5 @@
+mod appearance;
+mod command_search;
 #[cfg(test)]
 pub(crate) mod conflicts;
 #[cfg(test)]
@@ -6,6 +8,12 @@ mod mirror;
 #[cfg(test)]
 mod offline_editor_test;
 mod preview;
+#[cfg(test)]
+mod search_native_test;
+mod settings;
+mod workspace_chrome;
+
+use workspace_chrome::{Chrome, Control};
 
 use std::{
     sync::Arc,
@@ -18,10 +26,9 @@ use gpui::{
     actions, div, prelude::*, px, rgb,
 };
 use gpui_component::{
-    Selectable as _, Sizable as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Paste},
-    theme::{Theme, ThemeMode},
 };
 
 use crate::editor::{self, Profile, Sample};
@@ -39,27 +46,7 @@ pub(super) struct Palette {
 
 impl Palette {
     fn active(cx: &App) -> Self {
-        if Theme::global(cx).mode.is_dark() {
-            Self {
-                paper: 0x20241f,
-                panel: 0x282e29,
-                rule: 0x414943,
-                ink: 0xf1f2e9,
-                muted: 0xb6c0b6,
-                accent: 0x8bd3bc,
-                error: 0xffb39e,
-            }
-        } else {
-            Self {
-                paper: 0xfbfaf6,
-                panel: 0xf0f2ec,
-                rule: 0xdaddd3,
-                ink: 0x222a25,
-                muted: 0x535e55,
-                accent: 0x1b6e66,
-                error: 0x9c3222,
-            }
-        }
+        Chrome::active(cx).palette
     }
 }
 
@@ -75,6 +62,7 @@ actions!(
     [
         QuickOpen,
         CancelOpen,
+        CloseSettings,
         NextResult,
         PreviousResult,
         ToggleExplorer,
@@ -91,6 +79,7 @@ actions!(
 
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("ctrl-k", QuickOpen, Some("Nodus")),
         KeyBinding::new("ctrl-o", QuickOpen, Some("Nodus")),
         KeyBinding::new("ctrl-b", ToggleExplorer, Some("Nodus")),
         KeyBinding::new("ctrl-1", Source, Some("Nodus")),
@@ -99,7 +88,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveDraft, Some("Nodus")),
         KeyBinding::new("ctrl-alt-e", ExportSource, Some("Nodus")),
         KeyBinding::new("ctrl-alt-r", RecoverAttempt, Some("Nodus")),
-        KeyBinding::new("esc", CancelOpen, Some("NodusQuick > Input")),
+        KeyBinding::new("escape", CloseSettings, Some("NodusSettings")),
+        KeyBinding::new("escape", CancelOpen, Some("NodusQuick")),
         KeyBinding::new("up", PreviousResult, Some("NodusQuick > Input")),
         KeyBinding::new("down", NextResult, Some("NodusQuick > Input")),
         KeyBinding::new("ctrl-alt-l", ToggleAppearance, Some("Nodus")),
@@ -145,13 +135,20 @@ pub struct Workspace {
     explorer: bool,
     quick: bool,
     query: Entity<InputState>,
-    results: Vec<usize>,
+    results: Vec<command_search::Hit>,
+    query_epoch: u64,
+    ranked_query: String,
+    cache_failed: bool,
+    quick_scroll: ScrollHandle,
+    return_focus: Option<FocusHandle>,
+    settings: Option<settings::Page>,
+    theme_failed: bool,
     result: usize,
     searching: bool,
     panel_focus: FocusHandle,
     explorer_scroll: ScrollHandle,
     preview_scroll: ScrollHandle,
-    preview: Option<preview::Preview>,
+    preview: Option<(Arc<str>, preview::Preview)>,
     preview_task: Option<Task<()>>,
     search_task: Option<Task<()>>,
     save_task: Option<Task<()>>,
@@ -162,18 +159,34 @@ pub struct Workspace {
 
 impl Workspace {
     fn blank(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Find a note by title or text"));
+        appearance::initialize(window, cx);
+        window
+            .observe_window_appearance(|window, cx| {
+                if appearance::choice(cx) == appearance::Choice::System {
+                    appearance::apply(window, cx);
+                } else {
+                    window.refresh(); // Refresh the System preview, not the chosen theme.
+                }
+            })
+            .detach();
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes or type >"));
         let panel_focus = cx.focus_handle();
         panel_focus.focus(window);
-        cx.subscribe_in(&query, window, |this, _, event, window, cx| match event {
-            InputEvent::Change if this.quick => this.search(cx),
-            InputEvent::PressEnter { .. } if this.quick && !this.searching => {
-                if let Some(index) = this.results.get(this.result).copied() {
-                    this.pick(index, window, cx);
-                }
+        cx.subscribe_in(&query, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) && this.quick {
+                this.search(cx);
             }
-            _ => (),
+        })
+        .detach();
+        let search_focus = query.focus_handle(cx);
+        cx.on_focus(&search_focus, window, |this, window, cx| {
+            this.show_quick(window, cx)
+        })
+        .detach();
+        cx.on_blur(&search_focus, window, |this, window, cx| {
+            this.reset_quick(window, cx);
+            this.return_focus = None;
+            cx.notify();
         })
         .detach();
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
@@ -197,6 +210,13 @@ impl Workspace {
             quick: false,
             query,
             results: vec![],
+            query_epoch: 0,
+            ranked_query: String::new(),
+            cache_failed: false,
+            quick_scroll: ScrollHandle::new(),
+            return_focus: None,
+            settings: None,
+            theme_failed: false,
             result: 0,
             searching: false,
             panel_focus,
@@ -231,7 +251,11 @@ impl Workspace {
                     Ok(library) => {
                         this.library = Some(library);
                         if this.mirror.is_none() && !this.samples().is_empty() {
-                            this.open(0, window, cx, Some(("launch-to-editable", launched)));
+                            if this.quick || this.settings.is_some() {
+                                this.search_if_open(cx);
+                            } else {
+                                this.open(0, window, cx, Some(("launch-to-editable", launched)));
+                            }
                         }
                     }
                     Err(error) => {
@@ -603,7 +627,8 @@ impl Workspace {
             return;
         }
         let timing = self.quick.then_some(("quick-confirm-to-document", start));
-        self.quick = false;
+        self.reset_quick(window, cx);
+        self.return_focus = None;
         if self.document.as_ref().is_some_and(|doc| doc.index == index) {
             self.focus_document(window, cx);
             cx.notify();
@@ -613,10 +638,11 @@ impl Workspace {
     }
 
     fn show_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.library.is_none() {
-            return;
-        }
         if !self.quick {
+            let handle = self.query.focus_handle(cx);
+            if let Some(current) = window.focused(cx).filter(|focused| *focused != handle) {
+                self.return_focus = Some(current);
+            }
             self.quick = true;
             self.query
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -626,48 +652,146 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reset_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick = false;
+        self.query_epoch = self.query_epoch.wrapping_add(1);
         self.search_task = None;
-        self.focus_document(window, cx);
+        self.results.clear();
+        self.searching = false;
+        if !self.query.read(cx).value().is_empty() {
+            self.query
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn restore_focus(&self, window: &mut Window, cx: &App) {
+        if self.settings.is_some() {
+            self.panel_focus.focus(window);
+        } else if let Some(mirror) = &self.mirror {
+            mirror.read(cx).focus(window, cx);
+        } else {
+            self.focus_document(window, cx);
+        }
+    }
+
+    fn close_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_quick(window, cx);
+        if self.settings.is_none()
+            && self.mirror.is_none()
+            && self.document.is_none()
+            && !self.samples().is_empty()
+        {
+            self.return_focus = None;
+            self.open(0, window, cx, None);
+        } else if let Some(focus) = self.return_focus.take() {
+            focus.focus(window);
+        } else {
+            self.restore_focus(window, cx);
+        }
         cx.notify();
     }
 
+    fn activate(
+        &mut self,
+        target: command_search::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.quick || self.searching {
+            return;
+        }
+        let composing = self.query.update(cx, |input, cx| {
+            input.marked_text_range(window, cx).is_some()
+        });
+        if composing || self.query.read(cx).value().as_ref() != self.ranked_query {
+            if !composing {
+                self.search(cx);
+            }
+            return;
+        }
+        use command_search::Target;
+        match target {
+            Target::Settings => self.open_settings(settings::Page::Settings, window, cx),
+            Target::Appearance => self.open_settings(settings::Page::Appearance, window, cx),
+            Target::Sample(index) if index < self.samples().len() => {
+                if !self.flush(window, cx) {
+                    self.close_quick(window, cx);
+                    return;
+                }
+                self.settings = None;
+                if let Some(mirror) = self.mirror.take() {
+                    mirror.update(cx, |view, _| view.pause());
+                }
+                self.pick(index, window, cx);
+            }
+            Target::Paired(scope, id) if !self.isolated_offline() => {
+                if !self.flush(window, cx) {
+                    self.close_quick(window, cx);
+                    return;
+                }
+                self.reset_quick(window, cx);
+                self.return_focus = None;
+                self.settings = None;
+                if let Some(mirror) = &self.mirror {
+                    mirror.update(cx, |view, cx| view.open_from_search(scope, id, window, cx));
+                    mirror.read(cx).focus(window, cx);
+                } else {
+                    self.panel_focus.focus(window);
+                    self.mirror = Some(
+                        cx.new(|cx| mirror::Library::with_target(Some((scope, id)), window, cx)),
+                    );
+                }
+                cx.notify();
+            }
+            _ => (),
+        }
+    }
+
+    fn search_if_open(&mut self, cx: &mut Context<Self>) {
+        if self.quick {
+            self.search(cx);
+        }
+    }
+
     fn search(&mut self, cx: &mut Context<Self>) {
-        let query = self.query.read(cx).value().to_lowercase();
-        let notes: Vec<_> = self
+        let query = self.query.read(cx).value().to_string();
+        self.ranked_query.clone_from(&query);
+        let notes = self
             .samples()
             .iter()
-            .map(|note| (note.title.clone(), note.source.clone()))
+            .enumerate()
+            .map(|(index, note)| {
+                let source = self
+                    .document
+                    .as_ref()
+                    .filter(|doc| doc.index == index)
+                    .map_or(&note.source, |doc| &doc.committed);
+                (note.title.clone(), source.clone())
+            })
             .collect();
+        let include_cache = !self.isolated_offline()
+            && command_search::allow_paired_cache(
+                std::env::var_os("NODUS_PROFILE_DIR").is_some(),
+                std::env::var_os("NODUS_CORPUS").is_some(),
+                std::env::var_os("NODUS_MIRROR_DIR").is_some(),
+            );
+        self.query_epoch = self.query_epoch.wrapping_add(1);
+        let epoch = self.query_epoch;
+        self.results.clear();
         self.searching = true;
-        let search = cx.background_executor().spawn(async move {
-            let words: Vec<_> = query.split_whitespace().collect();
-            let mut titles = Vec::new();
-            let mut bodies = Vec::new();
-            for (index, (title, source)) in notes.iter().enumerate() {
-                let title = title.to_lowercase();
-                if words.iter().all(|word| title.contains(word)) {
-                    titles.push(index);
-                } else {
-                    let body = source.to_lowercase();
-                    if words
-                        .iter()
-                        .all(|word| title.contains(word) || body.contains(word))
-                    {
-                        bodies.push(index);
-                    }
-                }
-            }
-            titles.extend(bodies);
-            titles.truncate(8);
-            titles
-        });
+        let search = cx
+            .background_executor()
+            .spawn(async move { command_search::search(&query, notes, include_cache) });
         self.search_task = Some(cx.spawn(async move |this, cx| {
-            let results = search.await;
+            let (results, failed) = search.await;
             let _ = this.update(cx, |this, cx| {
+                if !this.quick || this.query_epoch != epoch {
+                    return;
+                }
                 this.results = results;
                 this.result = 0;
+                this.quick_scroll = ScrollHandle::new();
+                this.cache_failed = failed;
                 this.searching = false;
                 cx.notify();
             });
@@ -695,9 +819,10 @@ impl Workspace {
             return;
         };
         let source = doc.committed.clone();
-        let render = cx
-            .background_executor()
-            .spawn(async move { preview::parse(&source) });
+        let render = cx.background_executor().spawn(async move {
+            let parsed = preview::parse(&source);
+            (source, parsed)
+        });
         self.preview_task = Some(cx.spawn(async move |this, cx| {
             let preview = render.await;
             let _ = this.update(cx, |this, cx| {
@@ -707,22 +832,21 @@ impl Workspace {
         }));
     }
 
-    fn source_pane(&self, colors: Palette, cx: &Context<Self>) -> Div {
+    fn source_pane(&self, colors: Palette, inset: f32, cx: &Context<Self>) -> Div {
         let pane = div()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .p_4()
+            .px(px(inset))
+            .pb_4()
             .bg(rgb(colors.paper));
         match &self.document {
             Some(doc) if doc.input.is_some() => pane.child(
-                div()
-                    .mx_auto()
-                    .max_w(px(740.))
-                    .size_full()
-                    .font_family("monospace")
-                    .text_size(px(15.))
+                workspace_chrome::column()
+                    .h_full()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(14.))
                     .line_height(px(23.))
                     .capture_action(
                         cx.listener(|this, _: &Paste, window, cx| this.paste_source(window, cx)),
@@ -730,7 +854,10 @@ impl Workspace {
                     .child(
                         Input::new(doc.input.as_ref().unwrap())
                             .h_full()
-                            .appearance(false),
+                            .appearance(false)
+                            .px_0()
+                            .text_size(px(14.))
+                            .line_height(px(23.)),
                     ),
             ),
             Some(doc) => pane.flex().flex_col().gap_3()
@@ -740,9 +867,9 @@ impl Workspace {
                     .flex_1().min_h_0().w_full()
                     .overflow_y_scroll()
                     .mx_auto()
-                    .max_w(px(740.))
-                    .font_family("monospace")
-                    .text_size(px(15.))
+                    .max_w(px(workspace_chrome::COLUMN))
+                    .font_family("JetBrains Mono")
+                    .text_size(px(14.))
                     .line_height(px(23.))
                     .child(SharedString::from(doc.committed.to_string())),
             ),
@@ -750,90 +877,270 @@ impl Workspace {
         }
     }
 
-    fn preview_pane(&self, colors: Palette) -> impl IntoElement {
+    fn toggle_task(
+        &mut self,
+        task: preview::TaskMarker,
+        index: usize,
+        rendered: &Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = &self.document else { return };
+        if doc.index != index || !Arc::ptr_eq(&doc.committed, rendered) || doc.blocked_edit {
+            return;
+        }
+        let Some(input) = doc.input.clone() else {
+            return;
+        };
+        if !self.check_editor(window, cx) {
+            return;
+        }
+        if let Some((range, replacement)) = task.replacement(rendered) {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(Some(range), replacement, window, cx)
+            });
+        }
+    }
+
+    fn preview_pane(&self, colors: Palette, inset: f32, cx: &Context<Self>) -> impl IntoElement {
         div()
             .id("native-preview")
             .track_scroll(&self.preview_scroll)
             .overflow_y_scroll()
             .size_full()
             .bg(rgb(colors.paper))
-            .px_6()
-            .py_4()
-            .child(div().mx_auto().w_full().max_w(px(680.)).map(|el| {
+            .px(px(inset))
+            .pb_6()
+            .child(workspace_chrome::column().map(|el| {
                 if self.document.as_ref().is_some_and(|doc| doc.blocked_edit) {
                     el.text_color(rgb(colors.error))
                         .child("Preview paused until you recover unverified input.")
-                } else if let Some(preview) = &self.preview {
-                    el.child(preview.render(colors))
+                } else if let Some((source, preview)) = &self.preview {
+                    el.child(preview.render(colors, |task| {
+                        let doc = self.document.as_ref()?;
+                        if doc.input.is_none() || !Arc::ptr_eq(source, &doc.committed) {
+                            return None;
+                        }
+                        let (index, rendered) = (doc.index, source.clone());
+                        Some(
+                            Button::new(("markdown-task", task.byte))
+                                .small()
+                                .ghost()
+                                .compact()
+                                .w(px(24.))
+                                .text_color(rgb(colors.accent))
+                                .tab_stop(true)
+                                .label(if task.checked { "☑" } else { "☐" })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_task(task, index, &rendered, window, cx)
+                                })),
+                        )
+                    }))
                 } else {
                     el.child("Preparing preview…")
                 }
             }))
     }
 
-    fn tab(&self, label: &'static str, mode: Mode, cx: &Context<Self>) -> Button {
-        Button::new(label)
-            .ghost()
-            .small()
-            .label(label)
-            .selected(self.mode == mode)
-            .tab_stop(true)
-            .on_click(cx.listener(move |this, _, window, cx| this.switch(mode, window, cx)))
+    fn tab(&self, label: &'static str, mode: Mode, chrome: Chrome, cx: &Context<Self>) -> Control {
+        Control::new(
+            label,
+            label,
+            chrome,
+            self.mode == mode,
+            cx.listener(move |this, _, window, cx| this.switch(mode, window, cx)),
+        )
     }
 
-    fn quick_panel(&self, colors: Palette, cx: &Context<Self>) -> impl IntoElement {
+    fn search_bar(&self, chrome: Chrome, height: f32, cx: &Context<Self>) -> Div {
+        let colors = chrome.palette;
         div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h_full()
-            .occlude()
-            .bg(gpui::rgba(0x101a1666))
+            .relative()
+            .w_full()
+            .flex_shrink()
+            .min_w(px(148.))
+            .max_w(px(480.))
+            .key_context("NodusQuick")
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.quick {
+                        this.return_focus = window.focused(cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &CancelOpen, window, cx| this.close_quick(window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousResult, _, cx| this.move_result(false, cx)))
+            .on_action(cx.listener(|this, _: &NextResult, _, cx| this.move_result(true, cx)))
+            .capture_action(cx.listener(
+                |this, action: &gpui_component::input::Enter, window, cx| {
+                    if this.quick && !action.secondary {
+                        cx.stop_propagation();
+                        if let Some(hit) = this.results.get(this.result) {
+                            this.activate(hit.target.clone(), window, cx);
+                        }
+                    }
+                },
+            ))
+            .capture_action(
+                cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+                    if this.quick {
+                        cx.stop_propagation();
+                        this.close_quick(window, cx);
+                    }
+                }),
+            )
+            .child(Input::new(&self.query).small())
+            .when(self.quick, |el| {
+                el.child(gpui::deferred(
+                    div().absolute().top_full().left_0().w_full().pt_1().child(
+                        div()
+                            .occlude()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .max_h(px((height - 86.).clamp(140., 450.)))
+                            .bg(rgb(colors.paper))
+                            .border_1()
+                            .border_color(rgb(colors.rule))
+                            .rounded(px(6.))
+                            .shadow_md()
+                            .child(
+                                div()
+                                    .id("quick-results")
+                                    .track_scroll(&self.quick_scroll)
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .p_1()
+                                    .when(self.searching || self.results.is_empty(), |el| {
+                                        el.child(div().p_2().text_color(rgb(colors.muted)).child(
+                                            if self.searching {
+                                                "Searching…"
+                                            } else {
+                                                "No matching notes or commands"
+                                            },
+                                        ))
+                                    })
+                                    .when(!self.searching, |el| {
+                                        el.children(self.results.iter().enumerate().flat_map(
+                                            |(row, hit)| {
+                                                let title = hit.title.clone();
+                                                let detail = hit.detail.clone();
+                                                let target = hit.target.clone();
+                                                let epoch = self.query_epoch;
+                                                let header = (row == 0
+                                                    || self.results[row - 1].group != hit.group)
+                                                    .then(|| {
+                                                        div()
+                                                            .px_2()
+                                                            .pt_2()
+                                                            .pb_1()
+                                                            .text_xs()
+                                                            .text_color(rgb(colors.muted))
+                                                            .child(hit.group.label())
+                                                            .into_any_element()
+                                                    });
+                                                let hit = Control::new(
+                                                    ("result", row),
+                                                    title,
+                                                    chrome,
+                                                    self.result == row,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        if this.query_epoch == epoch {
+                                                            this.activate(
+                                                                target.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }),
+                                                )
+                                                .detail(detail)
+                                                .keep_focus()
+                                                .into_any_element();
+                                                header.into_iter().chain(std::iter::once(hit))
+                                            },
+                                        ))
+                                    }),
+                            )
+                            .when(self.cache_failed && !self.searching, |el| {
+                                el.child(
+                                    div()
+                                        .px_3()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(rgb(colors.error))
+                                        .child("Paired cache unavailable"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .border_t_1()
+                                    .border_color(rgb(colors.rule))
+                                    .text_xs()
+                                    .text_color(rgb(colors.muted))
+                                    .child("↑ ↓ Select   Enter Open   Esc Close"),
+                            ),
+                    ),
+                ))
+            })
+    }
+
+    fn move_result(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.searching || self.results.is_empty() {
+            return;
+        }
+        self.result = if down {
+            (self.result + 1).min(self.results.len() - 1)
+        } else {
+            self.result.saturating_sub(1)
+        };
+        let headers = (0..=self.result)
+            .filter(|&i| i == 0 || self.results[i - 1].group != self.results[i].group)
+            .count();
+        self.quick_scroll.scroll_to_item(self.result + headers);
+        cx.notify();
+    }
+
+    fn navigation(&self, chrome: Chrome, height: f32, cx: &Context<Self>) -> Div {
+        let p = chrome.palette;
+        div()
             .flex()
-            .justify_center()
-            .items_start()
-            .p_4()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(p.rule))
+            .bg(rgb(p.panel))
+            // Equal, flexible rails center the input and its anchored results
+            // even when the controls at the two edges have different widths.
             .child(
                 div()
-                    .key_context("NodusQuick")
                     .flex()
-                    .flex_col()
-                    .w_full()
-                    .max_w(px(480.))
-                    .bg(rgb(colors.paper))
-                    .border_1()
-                    .border_color(rgb(colors.rule))
-                    .rounded_md()
-                    .p_3()
-                    .gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Quick open"))
-                    .child(Input::new(&self.query))
-                    .when(self.searching || self.results.is_empty(), |el| {
-                        el.child(div().p_2().child(if self.searching {
-                            "Searching…"
-                        } else {
-                            "No matching notes"
-                        }))
-                    })
-                    .when(!self.searching, |el| {
-                        el.children(self.results.iter().enumerate().map(|(row, &index)| {
-                            Button::new(("result", row))
-                                .ghost()
-                                .w_full()
-                                .label(self.samples()[index].title.clone())
-                                .selected(row == self.result)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pick(index, window, cx)
-                                }))
-                        }))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(colors.muted))
-                            .child("↑ ↓ Select    Enter Open    Esc Close"),
-                    ),
+                    .flex_1()
+                    .min_w(px(84.))
+                    .child(workspace_chrome::mark(24.)),
+            )
+            .child(self.search_bar(chrome, height, cx))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .flex_1()
+                    .min_w(px(84.))
+                    .child(Control::new(
+                        "desktop-settings",
+                        "Settings",
+                        chrome,
+                        self.settings.is_some(),
+                        cx.listener(|view, _, window, cx| {
+                            view.open_settings(settings::Page::Settings, window, cx)
+                        }),
+                    )),
             )
     }
 
@@ -849,30 +1156,39 @@ impl Workspace {
                 self.focus_document(window, cx);
             }
         } else {
-            if !self.flush(window, cx) {
-                return;
-            }
-            self.quick = false;
-            self.mirror = Some(cx.new(|cx| mirror::Library::new(window, cx)));
+            self.open_mirror(window, cx);
         }
         cx.notify();
     }
 
-    fn change_appearance(&self, window: &mut Window, cx: &mut App) {
-        let mode = if Theme::global(cx).mode.is_dark() {
-            ThemeMode::Light
+    fn open_mirror(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.isolated_offline() || !self.flush(window, cx) {
+            return;
+        }
+        self.reset_quick(window, cx);
+        self.return_focus = None;
+        self.settings = None;
+        self.panel_focus.focus(window);
+        if self.mirror.is_none() {
+            self.mirror = Some(cx.new(|cx| mirror::Library::new(window, cx)));
         } else {
-            ThemeMode::Dark
-        };
-        Theme::change(mode, Some(window), cx);
+            self.restore_focus(window, cx);
+        }
+        cx.notify();
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Palette::active(cx);
-        if let Some(mirror) = &self.mirror {
+        let chrome = Chrome::active(cx);
+        let colors = chrome.palette;
+        let viewport = window.viewport_size();
+        let height = f32::from(viewport.height);
+        let width = viewport.width;
+        let inset = if width < px(680.) { 18. } else { 28. };
+        if self.settings.is_some() || self.mirror.is_some() {
             return div()
+                .track_focus(&self.panel_focus)
                 .size_full()
                 .flex()
                 .flex_col()
@@ -880,25 +1196,59 @@ impl Render for Workspace {
                 .text_color(rgb(colors.ink))
                 .key_context("Nodus")
                 .on_action(
-                    cx.listener(|this, _: &ToggleMirror, window, cx| {
-                        this.toggle_mirror(window, cx)
-                    }),
+                    cx.listener(|this, _: &QuickOpen, window, cx| this.show_quick(window, cx)),
                 )
-                .child(
-                    div().px_3().py_2().bg(rgb(colors.panel)).child(
-                        Button::new("back-to-samples")
-                            .ghost()
-                            .small()
-                            .label("Back to samples")
-                            .tab_stop(true)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_mirror(window, cx)),
-                            ),
-                    ),
-                )
-                .child(mirror.clone());
+                .on_action(cx.listener(|this, _: &ToggleAppearance, window, cx| {
+                    this.open_settings(settings::Page::Appearance, window, cx)
+                }))
+                .child(self.navigation(chrome, height, cx))
+                .map(|el| {
+                    if self.settings.is_some() {
+                        el.key_context("Nodus NodusSettings")
+                            .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
+                                if this.quick {
+                                    this.close_quick(window, cx);
+                                } else {
+                                    this.back_settings(window, cx);
+                                }
+                            }))
+                            .child(self.settings_pane(chrome, window, cx))
+                    } else if let Some(mirror) = &self.mirror {
+                        el.on_action(cx.listener(|this, _: &ToggleMirror, window, cx| {
+                            this.toggle_mirror(window, cx)
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1()
+                                .flex_shrink_0()
+                                .bg(rgb(colors.panel))
+                                .child(
+                                    Button::new("back-to-samples")
+                                        .outline()
+                                        .small()
+                                        .label("Back to samples")
+                                        .tab_stop(true)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_mirror(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(colors.muted))
+                                        .child("Ctrl+Shift+O"),
+                                ),
+                        )
+                        .child(mirror.clone())
+                    } else {
+                        el
+                    }
+                });
         }
-        let width = window.viewport_size().width;
         let show_explorer = self.explorer && (width >= px(680.) || self.document.is_none());
         #[cfg(test)]
         let sync_controls = self.offline_sync_controls(cx);
@@ -909,12 +1259,9 @@ impl Render for Workspace {
             .as_ref()
             .map(|doc| self.samples()[doc.index].title.clone());
         div().track_focus(&self.panel_focus).key_context("Nodus").relative().size_full().overflow_hidden()
-            .flex().flex_col().bg(rgb(colors.paper)).text_color(rgb(colors.ink)).text_size(px(14.))
+            .flex().flex_col().bg(rgb(colors.paper)).text_color(rgb(colors.ink)).font_family("Roboto").text_size(px(14.))
             .on_action(cx.listener(|this, _: &ToggleMirror, window, cx| this.toggle_mirror(window, cx)))
             .on_action(cx.listener(|this, _: &QuickOpen, window, cx| this.show_quick(window, cx)))
-            .on_action(cx.listener(|this, _: &CancelOpen, window, cx| this.close_quick(window, cx)))
-            .on_action(cx.listener(|this, _: &PreviousResult, _, cx| { this.result = this.result.saturating_sub(1); cx.notify(); }))
-            .on_action(cx.listener(|this, _: &NextResult, _, cx| { this.result = (this.result + 1).min(this.results.len().saturating_sub(1)); cx.notify(); }))
             .on_action(cx.listener(|this, _: &ToggleExplorer, _, cx| { this.explorer = !this.explorer; cx.notify(); }))
             .on_action(cx.listener(|this, _: &Source, window, cx| this.switch(Mode::Source, window, cx)))
             .on_action(cx.listener(|this, _: &Preview, window, cx| this.switch(Mode::Preview, window, cx)))
@@ -922,56 +1269,59 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SaveDraft, window, cx| { this.flush(window, cx); }))
             .on_action(cx.listener(|this, _: &ExportSource, window, cx| this.export(window, cx)))
             .on_action(cx.listener(|this, _: &RecoverAttempt, window, cx| this.recover(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleAppearance, window, cx| this.change_appearance(window, cx)))
-            .child(div().flex().flex_wrap().items_center().flex_shrink_0().gap_1().px_3().py_2().bg(rgb(colors.panel))
-                .child(div().mr_2().font_weight(FontWeight::SEMIBOLD).child("Nodus"))
-                .child(Button::new("explorer").ghost().small().label("Notes").tab_stop(true).selected(show_explorer)
-                    .on_click(cx.listener(move |this, _, window, cx| {
+            .on_action(cx.listener(|this, _: &ToggleAppearance, window, cx| this.open_settings(settings::Page::Appearance, window, cx)))
+            .child(self.navigation(chrome, height, cx))
+            .child(div().flex().flex_wrap().items_center().flex_shrink_0().gap_x_3().gap_y_1().px_3().py_2()
+                .border_b_1().border_color(rgb(colors.rule)).bg(rgb(colors.panel))
+                .child(div().flex().items_center().gap_1()
+                    .child(Control::new("explorer", "Notes", chrome, show_explorer, cx.listener(move |this, _, window, cx| {
                         if width < px(680.) { this.show_quick(window, cx); }
                         else { this.explorer = !this.explorer; cx.notify(); }
-                    })))
-                .child(Button::new("open").ghost().small().label("Open…").tab_stop(true)
-                    .on_click(cx.listener(|this, _, window, cx| this.show_quick(window, cx))))
-                .when(!self.isolated_offline(), |el| el.child(Button::new("paired-library").ghost().small().label("Paired library").tab_stop(true)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_mirror(window, cx)))))
+                    }))))
                 .when(self.isolated_offline(), |el| el.child("Isolated synthetic notes · Offline journal · No server writes"))
                 .child(div().flex_1())
-                .when(self.document.is_some(), |el| el.child(self.tab("Source", Mode::Source, cx))
-                    .child(self.tab("Preview", Mode::Preview, cx)).child(self.tab("Split", Mode::Split, cx))
-                    .child(Button::new("export").ghost().small().label("Export").tab_stop(true)
-                        .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))))
+                .when(self.document.is_some(), |el| el.child(div().flex().items_center().flex_shrink_0().gap_2()
+                    .child(div().flex().items_center().gap_px().p(px(2.)).rounded(px(6.)).border_1().border_color(rgb(colors.rule)).bg(rgb(colors.paper))
+                        .child(self.tab("Source", Mode::Source, chrome, cx))
+                        .child(self.tab("Preview", Mode::Preview, chrome, cx))
+                        .child(self.tab("Split", Mode::Split, chrome, cx)))
+                    .child(Control::new("export", "Export", chrome, false,
+                        cx.listener(|this, _, window, cx| this.export(window, cx)))))))
             .child(div().flex().flex_1().min_h_0().min_w_0()
-                .when(show_explorer, |el| el.child(div().w(px(220.)).flex_shrink_0().flex().flex_col().bg(rgb(colors.panel))
-                    .child(div().px_4().py_3().text_size(px(13.)).text_color(rgb(colors.muted)).child("Sample notes"))
+                .when(show_explorer, |el| el.child(div().w(px(236.)).flex_shrink_0().flex().flex_col().bg(rgb(colors.panel))
+                    .border_r_1().border_color(rgb(colors.rule))
+                    .child(div().flex().items_baseline().justify_between().gap_2().px_4().pt_4().pb_3()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Sample notes"))
+                        .when(self.library.is_some(), |el| {
+                            let count = self.samples().len();
+                            el.child(div().text_size(px(12.)).text_color(rgb(colors.muted)).child(format!("{count} {}", if count == 1 { "note" } else { "notes" })))
+                        }))
                     .child(div().id("explorer-list").track_scroll(&self.explorer_scroll).flex_1().min_h_0().overflow_y_scroll().px_2()
                         .children(self.samples().iter().enumerate().map(|(index, sample)| {
-                            div().id(("sample", index)).px_2().py_1().text_ellipsis().overflow_hidden().whitespace_nowrap().cursor_pointer()
-                                .rounded_sm().hover(|style| style.bg(rgb(colors.rule)))
-                                .when(self.document.as_ref().is_some_and(|doc| doc.index == index), |el| el.bg(rgb(colors.rule)))
-                                .child(sample.title.clone())
-                                .on_click(cx.listener(move |this, _, window, cx| this.pick(index, window, cx)))
+                            Control::new(("sample", index), sample.title.clone(), chrome,
+                                self.document.as_ref().is_some_and(|doc| doc.index == index),
+                                cx.listener(move |this, _, window, cx| this.pick(index, window, cx)))
+                                .note(&sample.source)
                         })))))
                 .child(div().flex().flex_col().flex_1().min_h_0().min_w_0()
                     .map(|el| if let Some(title) = title {
                         let split = self.mode == Mode::Split;
                         let stacked = split && width < px(800.);
-                        el.child(div().flex_shrink_0().w_full().px_6().pt_3()
-                            .when(!split, |el| el.mx_auto().max_w(px(772.)))
-                            .font_weight(FontWeight::SEMIBOLD).text_size(px(22.)).child(title))
+                        el.child(workspace_chrome::title(title, split, inset, colors))
                             .when_some(self.document.as_ref().filter(|doc| doc.index == 0).and_then(|_| self.offline_snapshot_notice()), |el, text| el.child(div().px_6().py_1().text_sm().text_color(rgb(colors.muted)).child(text.to_owned())))
                             .child(div().relative().flex().flex_1().min_h_0().min_w_0()
                                 .when(stacked, |el| el.flex_col())
-                                .child(self.source_pane(colors, cx))
+                                .child(self.source_pane(colors, inset, cx))
                                 .when(split, |el| el.child(div().flex_1().min_h_0().min_w_0().overflow_hidden().border_color(rgb(colors.rule))
                                     .map(|el| if stacked { el.border_t_1() } else { el.border_l_1() })
-                                    .child(self.preview_pane(colors))))
-                                .when(self.mode == Mode::Preview, |el| el.child(div().absolute().inset_0().occlude().child(self.preview_pane(colors)))))
+                                    .child(self.preview_pane(colors, inset, cx))))
+                                .when(self.mode == Mode::Preview, |el| el.child(div().absolute().inset_0().occlude().child(self.preview_pane(colors, inset, cx)))))
                     } else {
                         el.p_4().child(if self.load_error { "Could not open the private sample profile. Check its permissions or close the other window." }
                             else if self.library.is_some() { "No sample notes" } else { "Opening sample library…" })
                     })))
             .child(div().flex().items_center().flex_wrap().gap_2().px_3().py_1().border_t_1().border_color(rgb(colors.rule)).text_size(px(12.))
-                .text_color(rgb(if self.failed { colors.error } else { colors.muted })).child(self.message)
+                .bg(rgb(colors.panel)).text_color(rgb(if self.failed { colors.error } else { colors.muted })).child(self.message)
                 .when_some(self.document.as_ref().and_then(Document::copy_source), |el, (label, _)| el.child(Button::new("copy-exact").ghost().small().label(label).tab_stop(true)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some((_, source)) = this.document.as_ref().and_then(Document::copy_source) {
@@ -980,10 +1330,7 @@ impl Render for Workspace {
                     }))))
                 .when(self.document.as_ref().is_some_and(|d| d.blocked_edit), |el| el.child(Button::new("recover-attempt").ghost().small().label("Keep attempt and resume").tab_stop(true)
                     .on_click(cx.listener(|this, _, window, cx| this.recover(window, cx)))))
-                .child(div().flex_1())
-                .child(Button::new("appearance").ghost().small().label(if Theme::global(cx).mode.is_dark() { "Light" } else { "Dark" }).tab_stop(true)
-                    .on_click(cx.listener(|this, _, window, cx| this.change_appearance(window, cx)))))
+                .child(div().flex_1()))
             .when_some(sync_controls, |el, controls| el.child(controls))
-            .when(self.quick, |el| el.child(self.quick_panel(colors, cx)))
     }
 }

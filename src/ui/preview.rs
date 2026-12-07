@@ -1,7 +1,9 @@
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     FontStyle, FontWeight, HighlightStyle, IntoElement, ParentElement as _, SharedString,
     Styled as _, StyledText, div, px, rgb,
 };
+use gpui_component::button::Button;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
@@ -16,8 +18,28 @@ enum Mark {
     Link,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TaskMarker {
+    pub byte: usize,
+    pub checked: bool,
+}
+
+impl TaskMarker {
+    pub(super) fn replacement(self, source: &str) -> Option<(Range<usize>, &'static str)> {
+        let new = match (self.checked, source.as_bytes().get(self.byte)?) {
+            (true, b'x' | b'X') => " ",
+            (false, b' ') => "x",
+            _ => return None,
+        };
+        // GPUI input ranges are UTF-16; pulldown-cmark reports byte offsets.
+        let pos = source.get(..self.byte)?.encode_utf16().count();
+        Some((pos..pos + 1, new))
+    }
+}
+
 #[derive(Default)]
 struct Line {
+    task: Option<TaskMarker>,
     text: String,
     spans: Vec<(Range<usize>, Mark)>,
 }
@@ -97,7 +119,7 @@ struct Parse {
 
 impl Parse {
     fn flush(&mut self) {
-        if !self.line.text.is_empty() {
+        if self.line.task.is_some() || !self.line.text.is_empty() {
             self.blocks.push(Block::Text {
                 line: std::mem::take(&mut self.line),
                 heading: self.heading,
@@ -117,7 +139,7 @@ impl Parse {
 pub fn parse(source: &str) -> Preview {
     let mut out = Parse::default();
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
-    for event in Parser::new_ext(source, opts) {
+    for (event, span) in Parser::new_ext(source, opts).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
                 out.flush();
@@ -159,7 +181,16 @@ pub fn parse(source: &str) -> Preview {
             }
             Event::TaskListMarker(checked) => {
                 out.line = Line::default();
-                out.line.push(if checked { "☑  " } else { "☐  " }, &[]);
+                // Use the parser's source span, not a search for identical list text.
+                let raw = &source.as_bytes()[span.clone()];
+                if raw.ends_with(b"[ ]") || raw.ends_with(b"[x]") || raw.ends_with(b"[X]") {
+                    out.line.task = Some(TaskMarker {
+                        byte: span.end - 2,
+                        checked,
+                    });
+                } else {
+                    out.line.push(if checked { "☑  " } else { "☐  " }, &[]);
+                }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 out.flush();
@@ -224,11 +255,16 @@ pub fn parse(source: &str) -> Preview {
 }
 
 impl Preview {
-    pub fn render(&self, colors: Palette) -> impl IntoElement {
+    pub(super) fn render(
+        &self,
+        colors: Palette,
+        control: impl Fn(TaskMarker) -> Option<Button>,
+    ) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
+            .font_family("Roboto")
             .children(self.0.iter().map(|block| {
                 match block {
                     Block::Text {
@@ -238,18 +274,26 @@ impl Preview {
                         quote,
                     } => {
                         let size = match heading {
-                            1 => 30.,
-                            2 => 24.,
-                            3 => 19.,
+                            1 => 26.,
+                            2 => 21.,
+                            3 => 17.,
                             _ => 16.,
                         };
                         let mut el = div()
                             .pl(px((*depth * 16 + *quote * 14) as f32))
                             .text_size(px(size))
-                            .line_height(px(size * 1.45))
+                            .line_height(px(size * if *heading == 0 { 1.65 } else { 1.3 }))
+                            .when_some(line.task, |el, task| {
+                                let el = el.flex().items_start().gap_1();
+                                if let Some(button) = control(task) {
+                                    el.child(button)
+                                } else {
+                                    el.child(if task.checked { "☑" } else { "☐" })
+                                }
+                            })
                             .child(line.render(colors));
                         if *heading > 0 {
-                            el = el.font_weight(FontWeight::SEMIBOLD).mt_2();
+                            el = el.font_weight(FontWeight::SEMIBOLD).pt_2().pb_1();
                         }
                         if *quote > 0 {
                             el = el
@@ -291,6 +335,34 @@ impl Preview {
                         .into_any_element(),
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn task_controls_target_only_parsed_markers_after_unicode() {
+        let text =
+            "🛶 [x] `- [ ] inline`\n\n- [X] repeat  \n- [ ] repeat\n\n```\n- [ ] code\n```\n";
+        let markers: Vec<_> = parse(text)
+            .0
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Text { line, .. } => line.task,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers.len(), 2);
+        for (m, raw, replacement) in [
+            (markers[0], "[X] repeat", " "),
+            (markers[1], "[ ] repeat", "x"),
+        ] {
+            let offset = text.find(raw).unwrap() + 1;
+            assert_eq!(m.byte, offset);
+            let units = text[..offset].encode_utf16().count();
+            assert_eq!(m.replacement(text), Some((units..units + 1, replacement)));
+        }
     }
 }
 
