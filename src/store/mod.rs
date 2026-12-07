@@ -57,6 +57,13 @@ pub struct Entry {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CacheScope(String, String);
 
+#[cfg(test)]
+impl CacheScope {
+    pub(crate) fn synthetic() -> Self {
+        Self("synthetic-origin".into(), "synthetic-realm".into())
+    }
+}
+
 pub(crate) fn scan_cached(
     mut visit: impl FnMut(&CacheScope, String, String, String),
 ) -> Result<()> {

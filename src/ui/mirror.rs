@@ -155,6 +155,10 @@ impl Library {
                             this.open_scoped(id, Some(scope), cx);
                         }
                     }
+                    Err(_) if cached_only && this.pending_target.is_none() => {
+                        // Settings requested a normal open while the cached open was in flight.
+                        this.load(window, cx);
+                    }
                     Err(error) => {
                         this.failed = true;
                         this.message = error.to_string();
@@ -165,6 +169,20 @@ impl Library {
         })
         .detach();
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_succeeded(&self) -> Option<bool> {
+        (!self.busy).then(|| self.status.is_some() && !self.failed)
+    }
+
+    pub fn open_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_target = None;
+        if self.mirror.is_none() {
+            self.load(window, cx);
+        } else {
+            self.focus(window, cx);
+        }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &gpui::App) {

@@ -189,17 +189,86 @@ fn enter_opens_the_current_search_result() {
                         .downcast::<Workspace>()
                         .unwrap()
                         .update(cx, |view, cx| {
-                            view.open_settings(settings::Page::Settings, window, cx);
-                            view.open_mirror(window, cx);
-                            let library = view.mirror.clone().expect("opened paired library");
+                            view.switch(Mode::Preview, window, cx);
+                            view.switch(Mode::Source, window, cx);
+                            view.open(0, window, cx, None);
+                            // Simulate a ranked hit whose cache disappeared before activation.
+                            view.quick = true;
+                            view.ranked_query.clear();
+                            view.activate(
+                                command_search::Target::Paired(
+                                    crate::store::CacheScope::synthetic(),
+                                    "missing".into(),
+                                ),
+                                window,
+                                cx,
+                            );
+                        });
+                })
+                .unwrap();
+            let load_result = |cx: &mut gpui::AsyncApp| {
+                window
+                    .update(cx, |root, _, cx| {
+                        let view = root.view().clone().downcast::<Workspace>().unwrap();
+                        view.read(cx)
+                            .mirror
+                            .as_ref()
+                            .unwrap()
+                            .read(cx)
+                            .load_succeeded()
+                    })
+                    .unwrap()
+            };
+            for _ in 0..100 {
+                if load_result(cx).is_some() {
+                    break;
+                }
+                wait.timer(Duration::from_millis(20)).await;
+            }
+            assert_eq!(load_result(cx), Some(false));
+            window
+                .update(cx, |root, window, cx| {
+                    root.view()
+                        .clone()
+                        .downcast::<Workspace>()
+                        .unwrap()
+                        .update(cx, |view, cx| {
+                            assert!(
+                                view.preview.is_none(),
+                                "previous note's preview survived the switch"
+                            );
+                            assert!(!data.join("nodus-desktop-mirror").exists());
+                            let library = view.mirror.clone().unwrap();
                             view.open_settings(settings::Page::Settings, window, cx);
                             view.open_mirror(window, cx);
                             assert!(
                                 view.settings.is_none() && view.mirror.as_ref() == Some(&library)
                             );
-                            view.toggle_mirror(window, cx); // same path as Back to samples
+                        });
+                })
+                .unwrap();
+            for _ in 0..100 {
+                if load_result(cx).is_some() {
+                    break;
+                }
+                wait.timer(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                load_result(cx),
+                Some(true),
+                "explicit profile open did not recover"
+            );
+            assert!(data.join("nodus-desktop-mirror/mirror.sqlite3").is_file());
+            window
+                .update(cx, |root, window, cx| {
+                    root.view()
+                        .clone()
+                        .downcast::<Workspace>()
+                        .unwrap()
+                        .update(cx, |view, cx| {
+                            view.toggle_mirror(window, cx);
                             assert!(view.mirror.is_none());
-                            assert_eq!(view.document.as_ref().unwrap().index, 1);
+                            assert_eq!(view.document.as_ref().unwrap().index, 0);
                         });
                 })
                 .unwrap();

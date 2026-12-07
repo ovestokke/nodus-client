@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Install build dependencies in the CI container
-        run: pacman -Syu --noconfirm --needed git rustup clang pkgconf libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader fontconfig freetype2
+        run: pacman -Syu --noconfirm --needed git rustup clang pkgconf libxcb libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader vulkan-swrast fontconfig freetype2 ca-certificates hicolor-icon-theme
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0

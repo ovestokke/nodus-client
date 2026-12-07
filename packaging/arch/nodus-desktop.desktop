@@ -3,5 +3,6 @@ Type=Application
 Name=Nodus Desktop
 Comment=Open the Nodus Markdown workspace
 Exec=nodus-desktop
+Icon=nodus-desktop
 Terminal=false
 Categories=Office;TextEditor;

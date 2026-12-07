@@ -813,6 +813,7 @@ impl Workspace {
 
     fn schedule_preview(&mut self, cx: &mut Context<Self>) {
         if self.mode == Mode::Source {
+            self.preview_task = None;
             return;
         }
         let Some(doc) = &self.document else {
@@ -1169,10 +1170,10 @@ impl Workspace {
         self.return_focus = None;
         self.settings = None;
         self.panel_focus.focus(window);
-        if self.mirror.is_none() {
-            self.mirror = Some(cx.new(|cx| mirror::Library::new(window, cx)));
+        if let Some(library) = &self.mirror {
+            library.update(cx, |view, cx| view.open_profile(window, cx));
         } else {
-            self.restore_focus(window, cx);
+            self.mirror = Some(cx.new(|cx| mirror::Library::new(window, cx)));
         }
         cx.notify();
     }
